@@ -1,0 +1,168 @@
+name: build
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generuj cały projekt (nie trzeba wgrywać folderu src)
+        run: |
+          set -e
+          rm -rf src build.gradle settings.gradle gradle.properties gradlew gradlew.bat gradle
+          cat > settings.gradle <<'NOPUSH_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          NOPUSH_EOF
+          cat > gradle.properties <<'NOPUSH_EOF'
+          org.gradle.jvmargs=-Xmx1G
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+          fabric_version=0.119.2+1.21.4
+          mod_version=5.0.0
+          file_tag=v5
+          NOPUSH_EOF
+          cat > build.gradle <<'NOPUSH_EOF'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+          }
+
+          version = project.file_tag
+          group = 'nopush.n2'
+          base { archivesName = 'nopush_n_2_' }
+
+          repositories {
+              maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
+              mavenCentral()
+          }
+
+          loom {
+              splitEnvironmentSourceSets()
+              mods {
+                  "nopush_n_2_" {
+                      sourceSet sourceSets.main
+                      sourceSet sourceSets.client
+                  }
+              }
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.mod_version
+              filesMatching("fabric.mod.json") { expand "version": project.mod_version }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+              it.options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          NOPUSH_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'NOPUSH_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "nopush_n_2_",
+            "version": "${version}",
+            "name": "no-push n_2_",
+            "description": "Blokuje wypychanie gracza z bloków.",
+            "authors": [
+              "n_2_"
+            ],
+            "license": "MIT",
+            "environment": "client",
+            "mixins": [
+              {
+                "config": "nopush_n_2_.client.mixins.json",
+                "environment": "client"
+              }
+            ],
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.4",
+              "java": ">=21"
+            }
+          }
+          NOPUSH_EOF
+          mkdir -p src/client/resources
+          cat > src/client/resources/nopush_n_2_.client.mixins.json <<'NOPUSH_EOF'
+          {
+            "required": true,
+            "package": "nopush.n2.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["ClientPlayerEntityMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          NOPUSH_EOF
+          mkdir -p src/client/java/nopush/n2/mixin
+          cat > src/client/java/nopush/n2/mixin/ClientPlayerEntityMixin.java <<'NOPUSH_EOF'
+          package nopush.n2.mixin;
+
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /**
+           * Blokuje wypychanie gracza z bloków.
+           */
+          @Mixin(ClientPlayerEntity.class)
+          public abstract class ClientPlayerEntityMixin {
+              @Inject(method = "pushOutOfBlocks", at = @At("HEAD"), cancellable = true)
+              private void nopush$cancelBlockPush(double x, double z, CallbackInfo ci) {
+                  ci.cancel();
+              }
+          }
+          NOPUSH_EOF
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+      - name: Build (z ponawianiem przy błędach sieci)
+        run: |
+          for i in 1 2 3; do
+            gradle build --no-daemon && exit 0
+            echo "Próba $i nieudana, ponawiam za 30 s..."
+            sleep 30
+          done
+          exit 1
+      - name: Sprawdź zawartość jara
+        run: |
+          J=$(ls build/libs/*.jar | grep -v sources | head -1)
+          echo "Jar: $J"
+          unzip -l "$J"
+          unzip -l "$J" | grep -q "fabric.mod.json"
+          unzip -l "$J" | grep -q "mixins.json"
+          unzip -l "$J" | grep -q "ClientPlayerEntityMixin.class"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nopush_n_2_-v5
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
